@@ -12,6 +12,24 @@
 📑 <a href="ArefFarhadi-TaranehASR.pdf">Paper</a>&nbsp;&nbsp;|&nbsp;&nbsp;🤗 <a href="https://huggingface.co/collections/areffarhadi/taraneh-asr-persian-automatic-speech-recognition">Hugging Face</a>
 </p>
 
+## [Update 14 Nov 2026]
+
+Fast inference for recordings of any length: [`scripts/transcribe_fast.py`](scripts/transcribe_fast.py) transcribes one hour of audio in about 13 seconds with Taraneh-WLarge and about 4 seconds with Taraneh-Q1.7B on one GPU, long files included. Usage and measurements are in [Fast inference and long files](#fast-inference-and-long-files).
+
+- Long files: [voice-activity detection](taraneh/longform.py#L169-L270) takes out the silence, and [`chunk_file`](taraneh/longform.py#L273-L340) cuts the speech at pauses into chunks of at most 20 seconds.
+- Whisper on the OpenAI toolkit: [checkpoint conversion](taraneh/whisper_openai.py#L99-L148) and a [batched greedy decoder](taraneh/whisper_openai.py#L252-L329) that picks the same tokens as `whisper.decode`.
+- Qwen3-ASR on vLLM: [one request per chunk](taraneh/qwen_fast.py#L45-L110), batched continuously.
+- Two GPUs for Whisper: [`FastWhisperPool`](taraneh/whisper_openai.py#L404-L431).
+
+FLEURS Persian test set on one RTX PRO 5000, model loading not counted:
+
+| Script | Model | Audio | Streaming | Real-time factor | 1 hour of audio takes | WER |
+|---|---|---|:---:|---:|---:|---:|
+| `transcribe_fast.py` | Taraneh-WLarge | 3.7 h, clips | No | 270x | 13 s | 4.48 |
+| `transcribe_fast.py` | Taraneh-WLarge | 3.8 h, long files | No | 270x | 13 s | 5.25 |
+| `transcribe_fast.py` | Taraneh-Q1.7B | 3.7 h, clips | Yes | 1,000x | 4 s | 6.98 |
+| `transcribe_fast.py` | Taraneh-Q1.7B | 3.8 h, long files | Yes | 950x | 4 s | 7.79 |
+
 Taraneh is a family of five Persian ASR models, fine-tuned on about 1,560 hours of Persian speech. Three are Whisper models and two are Qwen3-ASR models.
 
 | Name | Base checkpoint |
@@ -69,7 +87,7 @@ pip install -r requirements-qwen.txt
 
 ## Audio
 
-Use 16 kHz mono audio. WAV is the format the training code expects. Whisper reads a 30-second window, so split longer recordings before Whisper inference or training. Qwen3-ASR accepts longer files.
+Use 16 kHz mono audio. WAV is the format the training code expects. The models were trained on segments of 10 to 20 seconds, so split longer recordings before training. For inference on long recordings use `scripts/transcribe_fast.py`, which reads any length and any common format and does the splitting itself. See [Fast inference and long files](#fast-inference-and-long-files).
 
 ```bash
 ffmpeg -i input.mp3 -ac 1 -ar 16000 utt.wav
@@ -122,6 +140,81 @@ Example files: `examples/manifest.csv`, `examples/manifest.jsonl`.
 Inference writes `inference_results.csv` with columns `path`, `original_text`, `generated_text`.
 
 Whisper and Qwen use different fast paths.
+
+### Fast inference and long files
+
+`scripts/transcribe_fast.py` is the fastest way to run Taraneh-WLarge and Taraneh-Q1.7B, and the one to use for recordings longer than 30 seconds. It also runs the other three models. Whisper models run on the [OpenAI Whisper toolkit](https://github.com/openai/whisper), Qwen models on vLLM.
+
+```bash
+pip install -r requirements-fast.txt
+```
+
+One long recording. WAV, FLAC, OGG, MP3, M4A and video files all work, with no ffmpeg install:
+
+```bash
+python scripts/transcribe_fast.py \
+    --model Taraneh-WLarge \
+    --audio lecture.mp3 \
+    --output_dir results/lecture \
+    --save_txt
+```
+
+A folder or a manifest, with files of any length mixed together:
+
+```bash
+python scripts/transcribe_fast.py \
+    --model Taraneh-Q1.7B \
+    --manifest manifests/test.csv \
+    --output_dir results/Taraneh-Q1.7B
+```
+
+It writes `inference_results.csv` with the same columns as the other scripts, so scoring works unchanged, and `segments.jsonl` with one line per file: the transcript and its chunks with start and end times in seconds. `--save_txt` adds one `.txt` and one `.srt` per file.
+
+Measured on one RTX PRO 5000 (72 GB) with the FLEURS Persian test set: 3.7 hours as 871 clips, and 3.8 hours as the same clips joined into 23 files of about 10 minutes. Speed is transcription only, model loading not counted. WER is `Unified + spacing` from `persian_text_unify.py`. Streaming says whether the model can also transcribe audio as it arrives; that mode runs through `scripts/infer_qwen.py --mode streaming`, described below.
+
+| Script | Model | Audio | Streaming | Real-time factor | 1 hour of audio takes | WER |
+|---|---|---|:---:|---:|---:|---:|
+| `transcribe_fast.py` | Taraneh-WLarge | 3.7 h, clips | No | 270x | 13 s | 4.48 |
+| `transcribe_fast.py` | Taraneh-WLarge | 3.8 h, long files | No | 270x | 13 s | 5.25 |
+| `transcribe_fast.py` | Taraneh-Q1.7B | 3.7 h, clips | Yes | 1,000x | 4 s | 6.98 |
+| `transcribe_fast.py` | Taraneh-Q1.7B | 3.8 h, long files | Yes | 950x | 4 s | 7.79 |
+
+Loading the model adds about 2 seconds for Taraneh-WLarge and about 20 seconds for Taraneh-Q1.7B.
+
+The other inference scripts are not made for long files. `infer_whisper.py` reads only the first 30 seconds of a file. `infer_qwen.py` passes a long file to the model whole, the model stops after the first sentences, and the WER on the long files is 91%.
+
+The OpenAI toolkit's own long-file method, `whisper.transcribe`, does not suit these models. On the first four long files it reaches 29.2% WER at 14x, where `transcribe_fast.py` reaches 5.5% on the same four. It moves through a file by the timestamp tokens the model writes and skips silence by the model's no-speech probability. The Taraneh Whisper models were fine-tuned without timestamps: they write almost no timestamp tokens, and their no-speech probability is always zero.
+
+How a long file is handled:
+
+1. A file of up to 30 seconds is decoded whole, as the other scripts decode it.
+2. In a longer file, [Silero VAD](https://github.com/snakers4/silero-vad) finds the speech and every silence of two seconds or more is taken out. This step is needed, not optional. The Taraneh models were fine-tuned on single segments. Given a chunk that holds a few seconds of silence, they stop writing at the silence and drop the speech after it. Given a chunk of only silence or noise, they write an invented sentence.
+3. Each remaining stretch is cut at its quietest points into about equal chunks of at most 20 seconds, the segment length used in training.
+4. All chunks of all files go into one pool and are decoded in large GPU batches, longest first. The chunk texts of a file are joined with spaces.
+
+`--vad energy` only removes silence, by level, and keeps music. Use it for songs, where Silero can reject sung passages. `--vad none` removes nothing. `--max_chunk_sec` changes the chunk limit.
+
+Whisper. The checkpoint is converted once to the OpenAI format and kept in `~/.cache/taraneh/openai/`. That file also loads in the stock toolkit with `whisper.load_model(path)`. The model, the log-mel front end, the tokenizer and the token rules are the toolkit's. The weights run in float16, and the greedy decoding loop is a faster one that picks the same tokens as `whisper.decode`: on the test above the two give the same text for every chunk at the same batch size. `--batch_size 0`, the default, sets the batch from the free GPU memory, about 0.3 GB per chunk. `--device cuda:0,cuda:1` spreads the batches over two GPUs; with an RTX 4090 added, the long files ran at 435x.
+
+Qwen. Every chunk is one vLLM request, and vLLM batches the requests continuously. The prompt ends with `language fa<asr_text>`, the prefix used in fine-tuning. `--language auto` lets the model name the language instead; the WER is the same. `--gpu_memory_gb` is the GPU memory vLLM may take, 16 by default. Starting vLLM takes about 20 seconds, so for a few short files the Whisper model finishes first.
+
+GPUs are numbered as in `nvidia-smi`.
+
+From Python:
+
+```python
+from taraneh.fast import load_engine, transcribe_files
+from taraneh.models import resolve_model
+
+engine = load_engine(resolve_model("Taraneh-WLarge"), device="cuda:0")
+results, stats = transcribe_files(engine, ["lecture.mp3", "interview.wav"])
+print(results[0].text)
+print(results[0].segments[0])  # {"start": 0.0, "end": 18.4, "text": "..."}
+```
+
+Load a Qwen model inside `if __name__ == "__main__":`, because vLLM starts a worker process.
+
+The scripts below are the original paths. They decode one window per file.
 
 ### Whisper
 
@@ -301,8 +394,12 @@ python scripts/infer.py \
 ## Layout
 
 ```
-scripts/infer_whisper.py     fast Whisper inference (CTranslate2)
-scripts/infer_qwen.py        fast Qwen inference (vLLM)
+scripts/transcribe_fast.py  fastest inference, any file length (OpenAI Whisper, vLLM)
+taraneh/longform.py         audio reading, voice-activity detection, chunking
+taraneh/whisper_openai.py   Whisper on the OpenAI toolkit
+taraneh/qwen_fast.py        Qwen3-ASR on vLLM
+scripts/infer_whisper.py    Whisper, one window per file (CTranslate2)
+scripts/infer_qwen.py       Qwen, one request per file (vLLM)
 scripts/infer.py            either family, same engines
 scripts/make_manifest.py    CSV manifest and Qwen JSONL
 scripts/train_whisper.py    Whisper fine-tuning
